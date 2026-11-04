@@ -6,6 +6,7 @@ const crypto = require("crypto");
 const config = require("./config"); // Configurations (e.g., session expiry, base URLs)
 const chatbotService = require('./chatbotService');
 const redisClient = require("../utils/redis"); // Redis for caching
+const { runWithBusiness } = require("../utils/echo"); // bot replies → subscribed webhooks
 
 // Cache TTL: 5 minutes
 const CACHE_TTL = 300;
@@ -206,7 +207,8 @@ exports.handleWebhook = async (req, res) => {
   // Process asynchronously in the background
   const ipAddress = req.ip || req.connection?.remoteAddress;
   const userAgent = req.get('User-Agent');
-  processWebhookInBackground(data, ipAddress, userAgent)
+  // Replies sent while handling this message are echoed to the account's subscribed webhook.
+  runWithBusiness(data.sender_id, "chatbot", () => processWebhookInBackground(data, ipAddress, userAgent))
     .catch(err => logger.error("❌ Background webhook error:", err.message));
 };
 
@@ -813,6 +815,12 @@ async function findMatchingFlow(message, sender, receiver, username) {
     let bestFuzzyMatchRating = 0;
 
     for (const flow of flowRows) {
+      // Text / Image / Video / Audio / Document / Template keywords are sent by
+      // the automation service (shubham-whatsapp-automation), which receives
+      // the same webhook. Only chatbot rows (type 'chatbot', or none yet) run here.
+      const flowType = String(flow.type || "").trim().toLowerCase();
+      if (flowType && flowType !== "chatbot") continue;
+
       try {
         const triggerKeys = JSON.parse(flow.trigger_key || "[]");
         if (!Array.isArray(triggerKeys)) {
