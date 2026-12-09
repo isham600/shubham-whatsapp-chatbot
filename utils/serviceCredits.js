@@ -1,11 +1,17 @@
 const db = require("../config/db");
 const logger = require("./logger");
 
-// WhatsApp service-message charging for bot replies (24h free-form replies).
+// Credit charging for everything the bots send to Meta.
 //
 // Meta charges free-form replies since 1 Oct 2026, so every bot reply costs
-// 1 credit from credits.whatsapp_service_credits, logged in service_credit_logs.
-// Templates are not touched here (they keep their marketing/utility charge).
+// 1 credit from credits.whatsapp_service_credits. Templates the bots send
+// (flow Template node, keyword "Template" reply) cost 1 credit from the
+// template's own wallet, the same columns campaigns use:
+//   Permissions.whatsapp_credits = 1 → whatsapp_credits (unified)
+//   category 2 utility / 3 authentication → whatsapp_utility_credits
+//   otherwise (1 marketing)               → whatsapp_marketing_credits
+// Every charge, refund and block is a row in service_credit_logs
+// (credit_column says which wallet).
 //
 // Rules — same as PP1 campaigns and the backend's utils/service-credits.ts:
 //   payer = ci_admin.MasterReseller when set, otherwise the account itself
@@ -16,7 +22,6 @@ const logger = require("./logger");
 // response side stores Meta's message id, and a failed send is refunded.
 // Kept identical in shubham-whatsapp-chatbot and shubham-whatsapp-automation.
 
-const INSUFFICIENT = "Insufficient WhatsApp service credits";
 const ACCOUNT_TTL_MS = 60 * 1000;
 const accountCache = new Map(); // business number → { username, expires }
 
@@ -44,7 +49,7 @@ async function usernameForNumber(number) {
 
 async function payerFor(username) {
   const [rows] = await db.query(
-    `SELECT a.MasterReseller, p.postpaid, m.usertype
+    `SELECT a.MasterReseller, p.postpaid, p.whatsapp_credits AS unified, m.usertype
      FROM ci_admin a
      LEFT JOIN ci_admin m ON m.username = COALESCE(NULLIF(TRIM(a.MasterReseller), ''), a.username)
      LEFT JOIN Permissions p ON p.username = m.username
@@ -54,25 +59,40 @@ async function payerFor(username) {
   const row = rows[0] || {};
   const payer = String(row.MasterReseller || "").trim() || username;
   const allowNegative = Number(row.postpaid) === 1 && String(row.usertype || "").toLowerCase() === "reseller";
-  return { payer, allowNegative };
+  return { payer, allowNegative, unified: Number(row.unified) === 1 };
 }
 
-async function balanceOf(username) {
+const SERVICE_COLUMN = "whatsapp_service_credits";
+const COLUMNS = new Set([SERVICE_COLUMN, "whatsapp_marketing_credits", "whatsapp_utility_credits", "whatsapp_credits"]);
+
+async function balanceOf(username, column = SERVICE_COLUMN) {
+  if (!COLUMNS.has(column)) throw new Error(`Bad credit column ${column}`);
   const [rows] = await db.query(
-    "SELECT whatsapp_service_credits AS bal FROM credits WHERE username = ? LIMIT 1",
+    `SELECT ${column} AS bal FROM credits WHERE username = ? LIMIT 1`,
     [username]
   );
   return rows.length ? Number(rows[0].bal || 0) : null;
+}
+
+// Wallet for a template: same rule as PP1 campaigns (waba-engine CreditService).
+async function templateColumn(username, templateName, unified) {
+  if (unified) return "whatsapp_credits";
+  const [rows] = await db.query(
+    "SELECT category FROM templates WHERE template_name = ? AND username = ? ORDER BY id DESC LIMIT 1",
+    [templateName, username]
+  );
+  const cat = Number(rows[0]?.category);
+  return cat === 2 || cat === 3 ? "whatsapp_utility_credits" : "whatsapp_marketing_credits";
 }
 
 async function writeLog(c, action, credits, balanceAfter, note = null) {
   try {
     const [res] = await db.query(
       `INSERT INTO service_credit_logs
-         (username, billed_username, source, action, credits, balance_after,
+         (username, billed_username, source, credit_column, action, credits, balance_after,
           business_number, customer_number, message_ref, note, created_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NOW())`,
-      [c.username, c.payer, c.source, action, credits, balanceAfter,
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NOW())`,
+      [c.username, c.payer, c.source, c.column, action, credits, balanceAfter,
        c.businessNumber, c.customerNumber, c.messageRef || null, note ? String(note).slice(0, 255) : null]
     );
     return res.insertId || null;
@@ -82,16 +102,18 @@ async function writeLog(c, action, credits, balanceAfter, note = null) {
   }
 }
 
-// A real free-form reply: POST …/messages with a whatsapp body that isn't a
-// template (mark-as-read / typing calls have no `type`).
+// A real message: POST …/messages with a whatsapp body that has a type
+// (mark-as-read / typing calls have no `type`). A call that charges for
+// itself passes { skipServiceCharge: true } in its axios config.
 function isChargeableReply(config) {
+  if (config.skipServiceCharge) return false;
   if (String(config.method || "").toLowerCase() !== "post") return false;
   if (!/\/messages\/?$/.test(String(config.url || ""))) return false;
   let body = config.data;
   if (typeof body === "string") {
     try { body = JSON.parse(body); } catch { return false; }
   }
-  return !!(body && body.messaging_product === "whatsapp" && body.to && body.type && body.type !== "template")
+  return !!(body && body.messaging_product === "whatsapp" && body.to && body.type)
     ? body : false;
 }
 
@@ -99,34 +121,40 @@ function isChargeableReply(config) {
 async function charge(ctx, body) {
   const username = await usernameForNumber(ctx.businessNumber);
   if (!username) return null; // unknown account — cannot bill, let it through as before
-  const { payer, allowNegative } = await payerFor(username);
+  const { payer, allowNegative, unified } = await payerFor(username);
+  const isTemplate = body.type === "template";
+  const templateName = isTemplate ? String(body.template?.name || "") : "";
+  const column = isTemplate ? await templateColumn(username, templateName, unified) : SERVICE_COLUMN;
   const c = {
-    username, payer, source: ctx.source === "automation" ? "automation" : "chatbot",
+    username, payer, column, source: ctx.source === "automation" ? "automation" : "chatbot",
     businessNumber: ctx.businessNumber, customerNumber: String(body.to),
   };
   const [res] = await db.query(
     allowNegative
-      ? "UPDATE credits SET whatsapp_service_credits = whatsapp_service_credits - 1 WHERE username = ?"
-      : "UPDATE credits SET whatsapp_service_credits = whatsapp_service_credits - 1 WHERE username = ? AND whatsapp_service_credits >= 1",
+      ? `UPDATE credits SET ${column} = ${column} - 1 WHERE username = ?`
+      : `UPDATE credits SET ${column} = ${column} - 1 WHERE username = ? AND ${column} >= 1`,
     [payer]
   );
-  const balanceAfter = await balanceOf(payer);
+  const balanceAfter = await balanceOf(payer, column);
+  const what = isTemplate ? `template ${templateName}` : "service reply";
   if (!res.affectedRows) {
-    await writeLog(c, "blocked", 0, balanceAfter, "insufficient service credits");
-    const err = new Error(`${INSUFFICIENT} for ${payer} (balance ${balanceAfter ?? 0}) — reply to ${body.to} not sent`);
+    await writeLog(c, "blocked", 0, balanceAfter, `insufficient ${column} (${what})`);
+    const label = isTemplate ? `${column.replace(/_/g, " ")}` : "WhatsApp service credits";
+    const err = new Error(`Insufficient ${label} for ${payer} (balance ${balanceAfter ?? 0}) — ${what} to ${body.to} not sent`);
     err.code = "SERVICE_CREDITS_INSUFFICIENT";
     throw err;
   }
-  c.logId = await writeLog(c, "deduct", 1, balanceAfter);
+  c.logId = await writeLog(c, "deduct", 1, balanceAfter, isTemplate ? `template ${templateName}` : null);
   return c;
 }
 
 async function refund(c, reason) {
+  if (!COLUMNS.has(c.column)) return;
   await db.query(
-    "UPDATE credits SET whatsapp_service_credits = whatsapp_service_credits + 1 WHERE username = ?",
+    `UPDATE credits SET ${c.column} = ${c.column} + 1 WHERE username = ?`,
     [c.payer]
   );
-  await writeLog(c, "refund", 1, await balanceOf(c.payer), `send failed: ${reason}`);
+  await writeLog(c, "refund", 1, await balanceOf(c.payer, c.column), `send failed: ${reason}`);
 }
 
 /** Install on an axios instance. getCtx() returns { businessNumber, source } of the webhook being answered. */

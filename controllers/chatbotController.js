@@ -3410,7 +3410,7 @@ async function sendTemplateToAgent(agentData, sendername, receiver, apiUrl, acce
       }
     });
     
-    const response = await axios.post(apiUrl, templatePayload, { headers });
+    const response = await axios.post(apiUrl, templatePayload, { headers, skipServiceCharge: true }); // already charged by the assignment-notification credit check
 
     await logToPM2({
       username,
