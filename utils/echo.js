@@ -109,4 +109,7 @@ function onResponse(res) {
 
 axios.interceptors.response.use(onResponse);
 
+// Service-message charging: 1 service credit per free-form bot reply (utils/serviceCredits.js).
+require("./serviceCredits").install(axios, () => context.getStore());
+
 module.exports = { runWithBusiness };
